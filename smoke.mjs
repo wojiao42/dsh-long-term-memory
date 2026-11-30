@@ -876,5 +876,31 @@ await check('recall_feedback：add 后注入强制提醒，ack 后消失', async
   assert.ok(!text2.includes('回溯待补查'), 'ack 后仍注入待补查');
 });
 
+await check('注入超限时：保护偏好、删最旧、保留最新（v2.3.0）', async () => {
+  const cwd2 = join(tmp, 'workspace-shrink');
+  mkdirSync(join(cwd2, '.dsh', 'memory'), { recursive: true });
+  const lines = [
+    '# 记忆',
+    '',
+    '## 协作偏好',
+    '- [2020-01-01] 偏好：回答要简短，不要客套',
+    '',
+    '## 事实',
+    '- [2020-01-01] 旧事实AAA' + '甲'.repeat(120),
+    '- [2021-01-01] 旧事实BBB' + '乙'.repeat(120),
+    '- [2026-12-01] 新事实CCC' + '丙'.repeat(120),
+  ];
+  writeFileSync(join(cwd2, '.dsh', 'memory', 'MEMORY.md'), lines.join('\n'), 'utf8');
+  const h2 = {};
+  const reg2 = [];
+  mod.apply({ on: (e, f) => { h2[e] = f; }, tools: { register: (t) => reg2.push(t) } }, { dshHome: home, maxBytes: 700, guidedReading: false });
+  const out = await h2['agent/pre-step']({ agent: { session: { header: { cwd: cwd2 } } }, step: 1, signal: undefined }, async () => okDecision);
+  const text = (out.messages || []).map((m) => (m.content || []).map((c) => c.text || '').join('')).join('\n');
+  assert.ok(text.includes('新事实CCC'), '最新条目被删了');
+  assert.ok(text.includes('偏好：回答要简短'), '偏好条目被删了');
+  assert.ok(text.includes('精简'), '缺少精简说明');
+  assert.ok(!text.includes('旧事实AAA'), '最旧条目未被精简');
+});
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);

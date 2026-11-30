@@ -656,6 +656,38 @@ function ackFeedback(file, id) {
   return hit;
 }
 
+/**
+ * 注入超限时的精简策略（v2.3.0）：不按尾部截断（那会先丢最新条目）；
+ * 按「章节保护 + 最旧优先」删除带日期的条目；偏好/边界/禁忌章节最后才动，标题永不删。
+ */
+function shrinkBody(body, maxBytes) {
+  const PROTECT_SECTION = /(协作偏好|边界|禁忌|硬约束|主动看守)/;
+  const lines = body.split('\n');
+  let protect = false;
+  const metas = lines.map((line) => {
+    if (/^##\s/.test(line)) protect = PROTECT_SECTION.test(line);
+    const m = line.match(/^- \[(\d{4}-\d{2}-\d{2})\]/);
+    return { line, date: m ? m[1] : null, protected: protect, isBullet: /^- /.test(line) };
+  });
+  let removed = 0;
+  const drop = new Set();
+  const bytes = () =>
+    Buffer.byteLength(metas.filter((x) => !drop.has(x)).map((x) => x.line).join('\n'), 'utf8');
+  const byOldest = (a, b) => (a.date || '9999').localeCompare(b.date || '9999');
+  // 最新一批条目永不精简（最多保留当天全部），避免「越新越先丢」
+  const newestDate = metas.filter((m) => m.date).map((m) => m.date).sort().pop();
+  // 只精简「非保护章节」的旧条目；偏好/边界/禁忌永不因为超限被删。
+  const cands = metas
+    .filter((m) => m.isBullet && m.date && !m.protected && m.date !== newestDate)
+    .sort(byOldest);
+  for (const m of cands) {
+    if (bytes() <= maxBytes) break;
+    drop.add(m);
+    removed++;
+  }
+  return { body: metas.filter((m) => !drop.has(m)).map((m) => m.line).join('\n'), removed };
+}
+
 /** 生成「待补查」注入块；没有未处理反馈返回 null。 */
 function formatFeedbackBlock(file, maxItems = 3) {
   const open = loadFeedback(file).filter((x) => x.status !== 'acked');
@@ -814,24 +846,11 @@ export function apply(ctx, config = {}) {
     const body = escapeFramework(parts.join('\n\n---\n\n'));
     let content = `<system-reminder>\n${header}\n\n${body}\n</system-reminder>`;
     if (Buffer.byteLength(content, 'utf8') > maxBytes) {
-      // 按【字节】截断，而不是按字符：body 是 JS 字符串，slice() 数的是 UTF-16 码元，
-      // 中文 3 字节/字，按字符切会把 16KB 的上限实际放宽到约 48KB。
-      // 先扣掉包装（标签 + header + 提示语）的字节数，再退到字符边界，
-      // 避免把多字节字符切成两半（产生 U+FFFD）。
-      const notice =
-        `（记忆内容共 ${Buffer.byteLength(body, 'utf8')} 字节，超过本次注入上限 ${maxBytes} 字节；` +
-        '**下面只是前面一段，剩余内容没有被删除**：请用 read 工具直接读上面 ' +
-        '`<!-- scope: ... -->` 标注的记忆文件路径补齐，不要因为没注入就当作不存在。）';
-      const overhead = Buffer.byteLength(
-        `<system-reminder>\n${header}\n\n${notice}\n\n\n</system-reminder>`,
-        'utf8',
-      );
-      const raw = Buffer.from(body, 'utf8');
-      let end = Math.max(0, Math.min(raw.length, maxBytes - overhead));
-      while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
-      content = `<system-reminder>\n${header}\n\n${notice}\n\n${raw.subarray(0, end).toString('utf8')}\n</system-reminder>`;
+      // v2.3.0：不再从尾部截断（会先丢最新条目）；按「保护偏好/边界、先删最旧」精简。
+      const shrink = shrinkBody(body, Math.max(200, maxBytes - 500));
+      const notice = '（记忆体积超过本次注入上限，已按「保护偏好/边界、先删最旧条目」精简：移出 ' + shrink.removed + ' 条最旧条目。**原文件没有被删除**：完整内容请 read 上面 `<!-- scope: ... -->` 标注的记忆文件路径。）';
+      content = '<system-reminder>\n' + header + '\n\n' + notice + '\n\n' + shrink.body + '\n</system-reminder>';
     }
-
     injected.add(agent);
     signal?.throwIfAborted?.();
 
