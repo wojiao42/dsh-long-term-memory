@@ -668,8 +668,10 @@ function formatFeedbackBlock(file, maxItems = 3) {
     '<!-- 回溯待补查 -->\n' +
     `⚠️ 用户反馈：上轮「记忆回溯不到位」 **${open.length} 条**。**先补查再回答**，不要忽略：\n` +
     lines.join('\n') +
-    '\n处理要求：用 memory_recall / trace_origin 找回原文；必要时 read profile 详细文件；' +
-    '补查完调用 recall_feedback(action="ack", id=...) 关闭对应条目。'
+    '\n处理要求（精读回溯，不要只看摘要）：' +
+    '① 先 read 对应详细文件全文（profile USER-PROFILE / INTERESTS / NOTES-PROJECTS）；' +
+    '② 用 trace_origin 定位原文（尽量用 memoryText 或会话 ID）；③ 在回复里贴出原文摘录与时间；' +
+    '④ 补查完调用 recall_feedback(action="ack", id=...) 关闭。'
   );
 }
 
@@ -1553,6 +1555,7 @@ export function apply(ctx, config = {}) {
       detail: { type: 'string', description: 'add 时可选：用户的反馈原话或你判断的缺失点' },
       id: { type: 'string', description: 'ack 时必填：反馈 id（list 可见）' },
       scope: { type: 'string', description: "默认 'workspace'；也可 'global'" },
+      mode: { type: 'string', description: "add 时可选：'deep' 表示需要精读回溯（read 全文 + 核对原文）" },
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: {} },
@@ -1565,7 +1568,7 @@ export function apply(ctx, config = {}) {
       const fbFile = sidecarPaths(file).feedbackFile;
       if (args.action === 'add') {
         if (!String(args.topic || '').trim()) throw new Error('add 需要 topic');
-        const row = appendFeedback(fbFile, { topic: args.topic, detail: args.detail });
+        const row = appendFeedback(fbFile, { topic: args.topic, detail: args.detail, kind: args.mode === 'deep' ? 'deep' : 'miss' });
         return { ok: true, message: `已记录回溯反馈 ${row.id}：${row.topic}\n下次注入会提醒补查；补查完用 recall_feedback(action="ack", id="${row.id}") 关闭。`, row };
       }
       if (args.action === 'ack') {

@@ -867,6 +867,7 @@ await check('recall_feedback：add 后注入强制提醒，ack 后消失', async
   const text1 = (out1.messages || []).map((m) => (m.content || []).map((c) => c.text || '').join('')).join('\n');
   assert.ok(text1.includes('回溯待补查'), '注入里没有回溯待补查块');
   assert.ok(text1.includes('测试回溯主题'), '注入里没有具体主题');
+  assert.ok(text1.includes('精读回溯'), '注入里没有精读回溯要求');
 
   const ack = await fb.execute({ action: 'ack', id }, { agent: fbAgent });
   assert.ok(ack.ok, 'ack 失败');
