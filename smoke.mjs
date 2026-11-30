@@ -201,7 +201,7 @@ const fakeCtx = {
 const fakeAgent = { session: { header: { cwd } } };
 const okDecision = { kind: 'ok', messages: [] };
 
-await check('apply() 能正常挂载，订阅 pre-step，注册 8 个工具', () => {
+await check('apply() 能正常挂载，订阅 pre-step，注册 9 个工具', () => {
   mod.apply(fakeCtx, { dshHome: home });
   assert.ok(typeof handlers['agent/pre-step'] === 'function', '未订阅 agent/pre-step');
   assert.deepEqual(registered.map((t) => t.name), [
@@ -213,6 +213,7 @@ await check('apply() 能正常挂载，订阅 pre-step，注册 8 个工具', ()
     'memory_pending',
     'memory_scan',
     'memory_status',
+    'recall_feedback',
   ]);
 });
 
@@ -851,6 +852,27 @@ await check('memory_status 数的是会话目录，不是日志文件数', async
     if (saved === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = saved;
   }
+});
+
+await check('recall_feedback：add 后注入强制提醒，ack 后消失', async () => {
+  const fb = registered.find((t) => t.name === 'recall_feedback');
+  assert.ok(fb !== undefined, '未注册 recall_feedback');
+  const fbAgent = { session: { header: { cwd } } };
+  const added = await fb.execute({ action: 'add', topic: '测试回溯主题', detail: '用户说回溯不到位' }, { agent: fbAgent });
+  assert.ok(added.ok, 'add 失败');
+  const id = added.row.id;
+  assert.ok(existsSync(join(cwd, '.dsh', 'memory', 'recall-feedback.jsonl')), '反馈文件未创建');
+
+  const out1 = await handlers['agent/pre-step']({ agent: fbAgent, step: 1, signal: undefined }, async () => okDecision);
+  const text1 = (out1.messages || []).map((m) => (m.content || []).map((c) => c.text || '').join('')).join('\n');
+  assert.ok(text1.includes('回溯待补查'), '注入里没有回溯待补查块');
+  assert.ok(text1.includes('测试回溯主题'), '注入里没有具体主题');
+
+  const ack = await fb.execute({ action: 'ack', id }, { agent: fbAgent });
+  assert.ok(ack.ok, 'ack 失败');
+  const out2 = await handlers['agent/pre-step']({ agent: { session: { header: { cwd } } }, step: 1, signal: undefined }, async () => okDecision);
+  const text2 = (out2.messages || []).map((m) => (m.content || []).map((c) => c.text || '').join('')).join('\n');
+  assert.ok(!text2.includes('回溯待补查'), 'ack 后仍注入待补查');
 });
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

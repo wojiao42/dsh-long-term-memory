@@ -140,6 +140,7 @@ function sidecarPaths(memoryFile) {
     backupDir: join(dir, 'backup'),
     pendingFile: join(dir, 'MEMORY.pending.md'),
     scanStateFile: join(dir, '.autoscan.json'),
+    feedbackFile: join(dir, 'recall-feedback.jsonl'),
   };
 }
 
@@ -598,6 +599,80 @@ function countPending(text) {
   return parsePending(text).open.length;
 }
 
+// ─────────────────────────────────────────────────────────────
+// v2.2.0：回溯反馈闭环（用户指出「没回溯好」→ 下轮注入强制提醒 → ack 关闭）
+//   文件：<记忆文件同目录>/recall-feedback.jsonl，每行 {id, at, topic, detail, status}
+// ─────────────────────────────────────────────────────────────
+
+/** 读取反馈队列；文件不存在返回空数组。 */
+function loadFeedback(file) {
+  const rows = [];
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return rows;
+  }
+  for (const line of String(text).split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const j = JSON.parse(line);
+      if (j && j.id) rows.push(j);
+    } catch {
+      // 容忍单行损坏
+    }
+  }
+  return rows;
+}
+
+/** 未处理的反馈条数。 */
+function countOpenFeedback(file) {
+  return loadFeedback(file).filter((x) => x.status !== 'acked').length;
+}
+
+/** 追加一条反馈。 */
+function appendFeedback(file, { topic, detail, kind }) {
+  const at = new Date().toISOString();
+  const id = 'fb-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+  const row = { id, at, topic: String(topic || '').slice(0, 200), detail: String(detail || '').slice(0, 500), kind: kind || 'miss', status: 'pending' };
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+  return row;
+}
+
+/** 把某条反馈标记为已处理（整体重写，文件很小）。 */
+function ackFeedback(file, id) {
+  const rows = loadFeedback(file);
+  let hit = null;
+  const out = rows.map((r) => {
+    if (id && r.id === id && r.status !== 'acked') {
+      hit = r;
+      return { ...r, status: 'acked', ackedAt: new Date().toISOString() };
+    }
+    return r;
+  });
+  if (!hit) return null;
+  writeFileSync(file, out.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  return hit;
+}
+
+/** 生成「待补查」注入块；没有未处理反馈返回 null。 */
+function formatFeedbackBlock(file, maxItems = 3) {
+  const open = loadFeedback(file).filter((x) => x.status !== 'acked');
+  if (!open.length) return null;
+  const lines = open.slice(0, maxItems).map((x, i) => {
+    const detail = x.detail ? ' —— ' + x.detail : '';
+    return `${i + 1}. [${String(x.at || '').slice(0, 10)}] ${x.topic}${detail}（id: ${x.id}）`;
+  });
+  return (
+    '<!-- 回溯待补查 -->\n' +
+    `⚠️ 用户反馈：上轮「记忆回溯不到位」 **${open.length} 条**。**先补查再回答**，不要忽略：\n` +
+    lines.join('\n') +
+    '\n处理要求：用 memory_recall / trace_origin 找回原文；必要时 read profile 详细文件；' +
+    '补查完调用 recall_feedback(action="ack", id=...) 关闭对应条目。'
+  );
+}
+
 /** 把待审文件里第 lineIndex 行的状态标记改写掉（accept → [x]，drop → [- ]）。 */
 function markPending(pendingFile, text, target, mark) {
   const lines = String(text).split('\n');
@@ -635,6 +710,8 @@ export function apply(ctx, config = {}) {
   // 读取引导：把 profile 里"不注入的详细记忆文件"列进每轮注入，并说明何时先读。
   // 默认开启；用户不想要详细文件提示时可设 guidedReading: false。
   const guidedReading = config.guidedReading !== false;
+  // 回溯反馈闭环：默认开启（注入待补查提醒）。
+  const recallFeedback = config.recallFeedback !== false;
 
   const pathsFor = (agent) => resolveMemoryPaths(agent?.session?.header?.cwd, dshHome);
 
@@ -690,6 +767,21 @@ export function apply(ctx, config = {}) {
       }
     } catch {
       // 读不到待审文件就当没有
+    }
+
+    // 回溯待补查（v2.2.0）：用户反馈过的「回溯不到位」条目，强制出现在注入里。
+    if (recallFeedback) {
+      try {
+        const blocks = [];
+        for (const file of [global, workspace]) {
+          if (!file) continue;
+          const b = formatFeedbackBlock(sidecarPaths(file).feedbackFile);
+          if (b) blocks.push(b);
+        }
+        if (blocks.length) parts.push(blocks.join('\n\n'));
+      } catch {
+        // 读不到反馈文件就当没有
+      }
     }
 
     // 读取引导（v1.4）：MEMORY.md 只是"精简注入层"，详细内容在 profile 的
@@ -1451,6 +1543,50 @@ export function apply(ctx, config = {}) {
     },
   });
 
+  const recallFeedbackTool = defineTool({
+    name: 'recall_feedback',
+    description:
+      '记录/查看/关闭「记忆回溯不到位」的反馈。用户指出你答错、没回溯或回溯不充分时：先用 action="add" 记下 topic（+detail），补查原文后再用 action="ack" 关闭。未关闭的反馈会在下一轮注入开头强制提醒。',
+    parameters: {
+      action: { type: 'string', required: true, description: "'list' | 'add' | 'ack'" },
+      topic: { type: 'string', description: "add 时必填：哪个问题/主题回溯不到位" },
+      detail: { type: 'string', description: 'add 时可选：用户的反馈原话或你判断的缺失点' },
+      id: { type: 'string', description: 'ack 时必填：反馈 id（list 可见）' },
+      scope: { type: 'string', description: "默认 'workspace'；也可 'global'" },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: {} },
+      render: (_a, v) => [{ type: 'text', text: v.message }],
+    },
+    async execute(args, exec) {
+      const paths = pathsFor(exec?.agent);
+      const scope = args.scope === 'global' ? 'global' : 'workspace';
+      const { file } = targetFor(paths, scope);
+      const fbFile = sidecarPaths(file).feedbackFile;
+      if (args.action === 'add') {
+        if (!String(args.topic || '').trim()) throw new Error('add 需要 topic');
+        const row = appendFeedback(fbFile, { topic: args.topic, detail: args.detail });
+        return { ok: true, message: `已记录回溯反馈 ${row.id}：${row.topic}\n下次注入会提醒补查；补查完用 recall_feedback(action="ack", id="${row.id}") 关闭。`, row };
+      }
+      if (args.action === 'ack') {
+        if (!String(args.id || '').trim()) throw new Error('ack 需要 id');
+        const hit = ackFeedback(fbFile, args.id);
+        if (!hit) throw new Error(`没有找到未处理的反馈 id：${args.id}`);
+        return { ok: true, message: `已关闭回溯反馈 ${hit.id}：${hit.topic}`, row: hit };
+      }
+      const rows = loadFeedback(fbFile);
+      const open = rows.filter((x) => x.status !== 'acked');
+      const lines = open.map((x, i) => `${i + 1}. [${String(x.at).slice(0, 10)}] ${x.topic}${x.detail ? ' —— ' + x.detail : ''}（id: ${x.id}）`);
+      return {
+        ok: true,
+        file: fbFile,
+        open: open.length,
+        total: rows.length,
+        message: open.length ? `未处理 ${open.length} 条（共 ${rows.length} 条）：\n${lines.join('\n')}` : `没有未处理的回溯反馈（共 ${rows.length} 条记录）`,
+      };
+    },
+  });
+
   // 注册工具。注册失败必须可见——静默吞掉会让「工具不工作」变成一个查不出的谜。
   const toolset = [
     memoryAdd,
@@ -1461,6 +1597,7 @@ export function apply(ctx, config = {}) {
     memoryPending,
     memoryScan,
     memoryStatus,
+    recallFeedbackTool,
   ];
   if (!ctx.tools || typeof ctx.tools.register !== 'function') {
     throw new Error(

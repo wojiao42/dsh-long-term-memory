@@ -238,6 +238,19 @@ Markdown 记忆文件（+ 备份 + 待审队列，都可以用工具撤回）
 **代价**：判断质量取决于你用哪个 agent —— 插件不替你想。
 **收益**：整个过程你能逐行读懂、逐条核实；写错的成本被备份与撤销压到最低；读不读会话日志，由你一个开关决定。
 
+## 回溯反馈（v2.2.0）
+
+当用户指出「记忆回溯不到位 / 答错了 / 没回溯」时，用 `recall_feedback` 记录：
+
+```text
+recall_feedback(action="add", topic="<主题>", detail="<用户反馈>")   # 记录
+recall_feedback(action="list")                                     # 查看未处理
+recall_feedback(action="ack", id="fb-...")                          # 补查后关闭
+```
+
+- 未关闭的反馈会出现在**下一轮注入开头**（「回溯待补查」），强制先补查原文再回答；
+- 记录位置：`<记忆目录>/recall-feedback.jsonl`；
+- 可用 `recallFeedback: false` 关闭注入提醒。
 ## 安装
 
 ### 图形界面（桌面端，推荐）
@@ -296,6 +309,7 @@ node tools/publish-test.mjs    # 25 项断言：发布脚本与隐私扫描的�
 
 ## 版本
 
+- **v2.2.0**（2026-12-01）：新增 `recall_feedback` 回溯反馈闭环；未处理反馈会强制注入提醒。
 - **v2.1.0**（2026-11-11）：新增 `memory_import_candidates`——消费 `dsh-chatgpt-to-memory` 产出的候选，按类型/敏感度分派到 MEMORY / INTERESTS / USER-PROFILE / 待审，写前备份 + 去重 + 审计报告。首次用真实数据验证：13 条候选 → INTERESTS +3、USER-PROFILE +7、待审 +3、重复 0。
 
 - **v2.0.0**（2026-11-11）：**更名** `dsh-memory-file` → `dsh-long-term-memory`（插件 id / bundle 名同步改）；新增「读取引导」——每轮注入列出 `profile/` 下的详细记忆文件（INTERESTS / USER-PROFILE / NOTES-PROJECTS）与触发话题；`memory_recall` 搜索范围扩大到这些详细文件，命中标注 `scope=detail` 并提示读全文。数据格式、配置项、工具行为与 1.x 完全兼容。
